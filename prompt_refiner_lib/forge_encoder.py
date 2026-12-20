@@ -76,7 +76,7 @@ class ForgeGraphView:
                     or module._forward_hooks or module._forward_pre_hooks):
                 raise ValueError("dynamic Forge patches or hooks")
         dtype = adapter._compute_dtype
-        self.model = _borrow(adapter.encoder.model, dtype)
+        self.model = _borrow(adapter.decoder, dtype)
         self.config = copy(self.model.config)
         self.dtype = dtype
         embedding = self.model.embed_tokens
@@ -151,7 +151,7 @@ class ForgeQwenForText(PreTrainedModel, GenerationMixin):
         """Build a temporary view only after Forge has placed the encoder."""
         return ForgeGraphView(self)
 
-    def __init__(self, encoder, device, head=None):
+    def __init__(self, encoder, device, head=None, decoder=None):
         """Borrow the Forge encoder and enable cached text generation."""
         config = encoder.model.config
         super().__init__(PretrainedConfig(
@@ -162,6 +162,9 @@ class ForgeQwenForText(PreTrainedModel, GenerationMixin):
         ))
         self.encoder = encoder
         self.head = head
+        # A LoRA merge rebinds this to a borrowed copy; it defaults to the
+        # resident decoder so shared mode keeps borrowing Forge's weights.
+        self.decoder = decoder if decoder is not None else encoder.model
         self._execution_device = device
         weight = encoder.get_input_embeddings().weight
         self._compute_dtype = weight.dtype
@@ -189,7 +192,7 @@ class ForgeQwenForText(PreTrainedModel, GenerationMixin):
         """Run the existing Forge layers with absolute positions and per-layer KV state."""
         from backend.nn.llm.llama import attention_function, precompute_freqs_cis
 
-        decoder = self.encoder.model
+        decoder = self.decoder
         config = decoder.config
         hidden = decoder.embed_tokens(input_ids).to(dtype=self._compute_dtype)
         end = cache.length + input_ids.shape[1]
@@ -261,7 +264,7 @@ class ForgeQwen35ForText(ForgeQwenForText):
     def _uncached_hidden(self, input_ids, attention_mask):
         """Bypass MOSS-Image's diffusion projection when decoding the 4B variant."""
         if getattr(self.encoder, "projection", None) is not None:
-            decoder = self.encoder.model
+            decoder = self.decoder
             return decoder(decoder.embed_tokens(input_ids).to(dtype=self._compute_dtype))
         return super()._uncached_hidden(input_ids, attention_mask)
 
@@ -269,7 +272,7 @@ class ForgeQwen35ForText(ForgeQwenForText):
         """Run gated attention and DeltaNet recurrence with the borrowed decoder."""
         if cache.length == 0 and attention_mask is not None and not bool(attention_mask.all()):
             raise ValueError("Shared Qwen3.5 refinement requires an unpadded text prompt.")
-        decoder = self.encoder.model
+        decoder = self.decoder
         config = decoder.config
         hidden = decoder.embed_tokens(input_ids).to(dtype=self._compute_dtype)
         end = cache.length + input_ids.shape[1]

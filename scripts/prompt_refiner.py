@@ -41,6 +41,7 @@ if str(EXT_DIR) not in sys.path:
 # Forge imports extension scripts without guaranteeing their root is on sys.path.
 from prompt_refiner_lib import checkpoints, models  # noqa: E402
 from prompt_refiner_lib.lm_studio import DEFAULT_PORT, LMStudioError, LMStudioRequest  # noqa: E402
+from prompt_refiner_lib.lora import LORA_NONE, list_loras  # noqa: E402
 from prompt_refiner_lib.preferences import SettingsStore, atomic_destination, atomic_write  # noqa: E402
 from prompt_refiner_lib.prompt_rules import FAMILY_DEFAULTS, image_family, preset_for, restore_tags, split_tags  # noqa: E402
 from prompt_refiner_lib.sampling import SAMPLING_DEFAULTS, sampling_kwargs  # noqa: E402
@@ -757,6 +758,7 @@ def run_refine(
     keep_q=True, compress=False, lm_choice="Auto", family="Auto", tokenizer_override="",
     presence_penalty=SAMPLING_DEFAULTS["presence_penalty"],
     w8a8_prefill=False, use_forge_encoder=False, host_embeddings=False, decode_mode="Auto",
+    lora_name="",
 ):
     """Generator: streams the result text, a status line and a progress bar while generating."""
     if not prompt or not prompt.strip():
@@ -847,6 +849,18 @@ def run_refine(
                     return
                 device = model.device
                 w8a8_prefill = False
+                if lora_name and lora_name != LORA_NONE:
+                    from prompt_refiner_lib.lora import LORA_DIR, apply_shared_lora
+
+                    lora_path = LORA_DIR / lora_name
+                    if not lora_path.is_file():
+                        run_context.close()
+                        yield gr.update(), f"LoRA file not found: {lora_path}", ""
+                        return
+                    applied, skipped = apply_shared_lora(model, lora_path)
+                    details += f"; LoRA: {lora_name} (strength 1.0, {len(applied)} layers)"
+                    if skipped:
+                        details += f"; LoRA skipped: {'; '.join(skipped)}"
             else:
                 if device == "cuda":
                     torch.cuda.reset_peak_memory_stats()
@@ -1244,6 +1258,13 @@ def on_ui_tabs():
                 value=False,
                 info="Uses the active supported Qwen encoder with Forge's model settings. Untied encoders need their original LM head.",
             )
+            lora_row = gr.Row(visible=False)
+            with lora_row:
+                lora = gr.Dropdown(
+                    label="LoRA file (models/lora)", choices=[LORA_NONE] + list_loras(), value=LORA_NONE, scale=10,
+                    info="Applied to the active Forge encoder at strength 1.0 for this refinement only.",
+                )
+                lora_refresh = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
         with gr.Column(visible=False) as lm_studio_controls:
             with gr.Row():
                 lm_studio_model = gr.Dropdown(
@@ -1401,6 +1422,7 @@ def on_ui_tabs():
             "backend": backend, "lm_studio_port": lm_studio_port, "lm_studio_model": lm_studio_model,
             "lm_studio_disable_reasoning": lm_studio_disable_reasoning,
             "encoder": encoder, "use_forge_encoder": use_forge_encoder, "preset": preset, "max_new_tokens": max_new,
+            "lora": lora,
             "disable_thinking": empty_think, "preserve_lora": preserve_lora, "temperature": temperature,
             "top_p": top_p, "top_k": top_k, "min_p": min_p,
             "repetition_penalty": rep_penalty, "presence_penalty": presence, "seed": seed,
@@ -1427,6 +1449,13 @@ def on_ui_tabs():
         ram_warning.visible = bool(host_embeddings.value)
         host_embeddings.change(lambda enabled: gr.update(visible=enabled), inputs=[host_embeddings],
                                outputs=[ram_warning], queue=False, show_progress="hidden")
+        lora_row.visible = bool(use_forge_encoder.value)
+        if lora.value not in lora.choices:
+            lora.value = LORA_NONE
+        use_forge_encoder.change(
+            lambda enabled: gr.update(visible=bool(enabled)),
+            inputs=[use_forge_encoder], outputs=[lora_row], queue=False, show_progress="hidden",
+        )
         forge_visible = backend.value == "Forge"
         for control in (forge_controls, empty_think, presence, seed, lm_head_controls):
             control.visible = forge_visible
@@ -1460,6 +1489,15 @@ def on_ui_tabs():
             with settings.lock:
                 settings.choices["encoder"] = names or [None]
             return gr.update(choices=names, value=current if current in names else next(iter(names), None))
+
+        def _refresh_loras(current):
+            """Refresh LoRA choices and keep a saved selection valid."""
+            names = [LORA_NONE] + list_loras()
+            with settings.lock:
+                settings.choices["lora"] = names
+            return gr.update(choices=names, value=current if current in names else LORA_NONE)
+
+        lora_refresh.click(_refresh_loras, inputs=[lora], outputs=[lora])
 
         def _refresh_heads(current):
             """Refresh output heads and fall back to Auto when a file disappeared."""
@@ -1578,7 +1616,7 @@ def on_ui_tabs():
                     encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
                     max_new, seed, device, dtype, rope, keep_loaded, free_vram, *assignments.values(), empty_think,
                     keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8,
-                    use_forge_encoder, host_embeddings, decode_mode],
+                    use_forge_encoder, host_embeddings, decode_mode, lora],
             outputs=[output, status, progress_html, model_details],
             show_progress="hidden",
         )

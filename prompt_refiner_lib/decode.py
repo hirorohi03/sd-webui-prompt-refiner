@@ -1,5 +1,7 @@
 """CUDA graphs for standalone and Forge-managed Qwen text generation."""
 
+from contextlib import contextmanager
+
 import torch
 
 from .qwen35 import HybridCache, Qwen35ForCausalLM
@@ -172,6 +174,31 @@ def _draft_projection(head):
 class DecodeGraph:
     """Capture a single decoder step and reuse it across prompts on the same model."""
 
+    @staticmethod
+    @contextmanager
+    def _skip_offload_sync():
+        """Forge manual-cast ops wait on the offload stream; capture forbids that.
+
+        weights_manual_cast unconditionally calls memory_management.sync_stream,
+        and a capturing stream may only wait on captured events
+        (cudaErrorStreamCaptureIsolation). The borrowed shared-mode weights are
+        already resident, so the barrier is a no-op here and can be skipped.
+        """
+        from backend import memory_management
+
+        original = memory_management.sync_stream
+
+        def patched(device, stream=None):
+            if stream is not None:
+                return None
+            return original(device, stream)
+
+        memory_management.sync_stream = patched
+        try:
+            yield
+        finally:
+            memory_management.sync_stream = original
+
     def __init__(self, model, source, capacity, device, hidden=None):
         """Warm up kernels on a side stream before recording a fixed-shape forward."""
         cache = self.cache = StaticCache(source, capacity, device, model)
@@ -224,6 +251,10 @@ class DecodeGraph:
 
     def _capture(self, step, device, length):
         """Warm up and capture on a side stream using the same stable buffers."""
+        # Surface any latched asynchronous error here, before capture starts, so
+        # the failure names the offending kernel instead of surfacing later as
+        # cudaErrorStreamCaptureInvalidated.
+        torch.cuda.synchronize(device)
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
@@ -234,7 +265,8 @@ class DecodeGraph:
         torch.cuda.current_stream(device).wait_stream(stream)
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph, stream=stream, capture_error_mode="thread_local"):
-            step()
+            with self._skip_offload_sync():
+                step()
 
     def run(self, token, position=None, accepted=False):
         """Replay the recorded decoder with one input token."""
@@ -322,6 +354,7 @@ def generate(model, enc, options, stopping, mode="Auto"):
     # Neo's GGUF unpackers can create CPU constants during capture. A failed
     # capture can abort cudaMallocAsync even after Python catches the error.
     eligible = (mode != "Transformers" and supported
+                and not getattr(model, "_pr_skip_graph", False)
                 and ids.is_cuda and ids.shape[0] == 1
                 and 1 < limit and ids.shape[1] + limit <= 8192
                 and getattr(model, "_pr_graph_failed", None) != mode
@@ -344,6 +377,9 @@ def generate(model, enc, options, stopping, mode="Auto"):
                 graph, scores = _prepare(model, ids, limit, mtp)
         except (RuntimeError, ValueError, ImportError, TypeError, AttributeError, OSError, KeyError, AssertionError) as exc:
             print(f"[Prompt Refiner] CUDA decode unavailable, using Transformers: {exc}", flush=True)
+            import traceback
+
+            traceback.print_exc()
             if hasattr(model, "graph_view"):
                 model._pr_route = "Forge managed fallback"
             model._pr_graph = None

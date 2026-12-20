@@ -102,6 +102,12 @@ active encoder file. You can also select the exact original file under **LM head
 Anima's standard Qwen3 0.6B Base file uses a text completion template in both
 loading modes, with examples for the built-in natural-language and Danbooru presets.
 
+In shared mode a **LoRA file** dropdown appears below the encoder checkbox. Pick
+a safetensors LoRA from `models/lora` (subfolders included, shown as relative
+paths); it is applied to the borrowed encoder
+copy at strength 1.0 for that refinement only, so Forge's resident weights are
+never modified. This is independent of `<lora:...>` prompt tags.
+
 The shared mode keeps a KV cache for each refinement. Qwen3.5 also caches its
 DeltaNet recurrent state and convolution history. **Auto** can use a temporary
 CUDA graph while the active encoder is fully resident on the GPU. Dynamic
